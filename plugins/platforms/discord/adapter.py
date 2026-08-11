@@ -31,6 +31,14 @@ from urllib.parse import urljoin
 from agent.async_utils import (
     consume_detached_task_result as _consume_background_task_result,
 )
+from plugins.platforms.discord.channel_policy import (
+    CHANNEL_OWNERSHIP,
+    WILDCARD as _CHANNEL_WILDCARD,
+    credential_fingerprint as _credential_fingerprint,
+    parse_channel_entries as _parse_channel_entries,
+    read_channel_policy as _read_channel_policy,
+    resolve_channel_policy as _resolve_channel_policy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1014,6 +1022,36 @@ class DiscordAdapter(BasePlatformAdapter):
         # Mirrors the Telegram #58563 fix. Entries are dropped on finalize.
         self._last_overflow_preview: Dict[tuple, str] = {}
         self._warned_fail_closed_default = False
+        # ── Per-credential channel isolation (multiplex identity race) ──
+        # Channel admission policy is resolved HERE, once, from this adapter's
+        # own PlatformConfig.extra. Every awaited ingress path reads the
+        # snapshot instead of os.environ, so N authenticated bot credentials
+        # sharing one process no longer share one admission policy. Keys the
+        # config does not set keep the legacy env bridge (see channel_policy).
+        self._channel_policy_snapshot = _resolve_channel_policy(
+            getattr(config, "extra", None)
+        )
+        # Exclusive channel→credential binding. ``None`` means this deployment
+        # has not configured ownership, and the adapter behaves exactly as
+        # before; a frozen set means every ingress and outbound path rejects
+        # channels this credential does not own.
+        self._credential_fingerprint = _credential_fingerprint(
+            getattr(config, "token", None)
+        )
+        _declared_owned = (
+            config.extra.get("owned_channels")
+            if isinstance(getattr(config, "extra", None), dict)
+            else None
+        )
+        self._owned_channels: Optional[frozenset] = (
+            None
+            if _declared_owned is None
+            else CHANNEL_OWNERSHIP.claim(
+                self._credential_fingerprint,
+                _parse_channel_entries(_declared_owned),
+                adapter_name=self.name,
+            )
+        )
 
     def _config_value(
         self, key: str, default: Any, *, env_key: Optional[str] = None
@@ -1046,6 +1084,75 @@ class DiscordAdapter(BasePlatformAdapter):
             return int(value)
         except (TypeError, ValueError):
             return 0
+
+    # ── Per-credential channel policy + ownership ───────────────────────
+    # ``getattr`` fallbacks throughout guard fixtures that build an adapter
+    # via ``object.__new__(DiscordAdapter)`` and skip __init__ (AGENTS.md
+    # pitfall #17), which must keep the pre-existing legacy behaviour.
+
+    def _channel_policy(self, key: str) -> frozenset:
+        """Resolve one channel-policy list for THIS adapter.
+
+        Prefers the construction-time snapshot of ``PlatformConfig.extra``;
+        falls back to the legacy ``DISCORD_*`` env bridge only for keys this
+        adapter was not configured with.
+        """
+        return _read_channel_policy(
+            getattr(self, "_channel_policy_snapshot", None), key
+        )
+
+    def _discord_owned_channels(self) -> Optional[frozenset]:
+        """Channels bound to this credential, or None when unconfigured."""
+        return getattr(self, "_owned_channels", None)
+
+    def _discord_channel_is_owned(self, channel_keys: set) -> bool:
+        """True when this credential owns one of *channel_keys*.
+
+        Returns True unconditionally when ownership is not configured, so
+        single-credential deployments are unaffected. When ownership IS
+        configured the check fails closed: an unresolvable channel (empty
+        key set) is not owned.
+        """
+        owned = self._discord_owned_channels()
+        if owned is None:
+            return True
+        if _CHANNEL_WILDCARD in owned:
+            return True
+        return bool(set(channel_keys) & owned)
+
+    def _discord_channel_owned(self, channel: Any) -> bool:
+        """Ownership check for a resolved Discord channel object.
+
+        DMs are exempt: a direct message reaches only the bot it was sent to,
+        so DM traffic is already credential-scoped and has its own allowlist.
+        """
+        owned = self._discord_owned_channels()
+        if owned is None:
+            return True
+        if channel is None:
+            return False
+        if isinstance(channel, discord.DMChannel):
+            return True
+        keys = self._discord_channel_keys_from_channel(
+            channel, self._get_parent_channel_id(channel)
+        )
+        return self._discord_channel_is_owned(keys)
+
+    def _discord_message_channel_owned(self, message: Any) -> bool:
+        """Ownership check for an inbound message, logged once per rejection."""
+        if self._discord_owned_channels() is None:
+            return True
+        channel = getattr(message, "channel", None)
+        if self._discord_channel_owned(channel):
+            return True
+        logger.debug(
+            "[%s] Dropping Discord message %s: channel %s belongs to another "
+            "bot credential",
+            self.name,
+            getattr(message, "id", "unknown"),
+            getattr(channel, "id", "unknown"),
+        )
+        return False
 
     def _handle_bot_task_done(self, task: asyncio.Task) -> None:
         """Surface post-startup discord.py task exits to the gateway supervisor.
@@ -1328,6 +1435,13 @@ class DiscordAdapter(BasePlatformAdapter):
         claim: bool,
     ) -> tuple[bool, bool]:
         """Return ``(admitted, role_authorized)`` for one Discord event."""
+        # Channel→credential ownership is the FIRST gate, ahead of the dedup
+        # claim below. Every authenticated bot in the guild receives this
+        # event; only its owner may claim the message id, react to it, or
+        # dispatch a session for it. Rejecting after the claim would still
+        # leave N credentials racing for the same message.
+        if not self._discord_message_channel_owned(message):
+            return False, False
         message_id = str(getattr(message, "id", ""))
         if claim:
             if self._dedup.is_duplicate(message_id):
@@ -2012,19 +2126,37 @@ class DiscordAdapter(BasePlatformAdapter):
         if isinstance(configured, dict) and "channels" in configured:
             raw = configured.get("channels")
             if isinstance(raw, list):
-                return {str(item).strip() for item in raw if str(item).strip()}
+                return self._restrict_to_owned_channels(
+                    {str(item).strip() for item in raw if str(item).strip()}
+                )
             raw = str(raw or "")
             if raw.strip():
-                return {item.strip() for item in raw.split(",") if item.strip()}
+                return self._restrict_to_owned_channels(
+                    {item.strip() for item in raw.split(",") if item.strip()}
+                )
         raw = os.getenv("DISCORD_MISSED_MESSAGE_BACKFILL_CHANNELS", "")
         if not raw.strip():
-            allowed = {
-                item.strip()
-                for item in os.getenv("DISCORD_ALLOWED_CHANNELS", "").split(",")
-                if item.strip()
-            }
-            return allowed | self._discord_free_response_channels()
-        return {item.strip() for item in raw.split(",") if item.strip()}
+            allowed = set(self._channel_policy("allowed_channels"))
+            return self._restrict_to_owned_channels(
+                allowed | self._discord_free_response_channels()
+            )
+        return self._restrict_to_owned_channels(
+            {item.strip() for item in raw.split(",") if item.strip()}
+        )
+
+    def _restrict_to_owned_channels(self, channels: set) -> set:
+        """Drop backfill scan targets owned by another bot credential.
+
+        Backfill is a REST scan, not a gateway event: without this every
+        credential would re-scan every channel in the shared allowlist and
+        race to claim the same missed messages.
+        """
+        owned = self._discord_owned_channels()
+        if owned is None or _CHANNEL_WILDCARD in owned:
+            return channels
+        if _CHANNEL_WILDCARD in channels:
+            return set(owned)
+        return {channel for channel in channels if channel in owned}
 
     def _missed_message_backfill_window_seconds(self) -> float:
         configured = self.config.extra.get("missed_message_backfill")
@@ -2126,6 +2258,10 @@ class DiscordAdapter(BasePlatformAdapter):
         missed = 0
         try:
             async for message in self._iter_missed_message_backfill_candidates(channels):
+                # Reject before the durable ledger write below: recording a
+                # message as "discovered" is this credential's claim on it.
+                if not self._discord_message_channel_owned(message):
+                    continue
                 scanned += 1
                 message_id = str(getattr(message, "id", ""))
                 self._record_discord_message_seen(message, status="discovered")
@@ -2843,6 +2979,11 @@ class DiscordAdapter(BasePlatformAdapter):
         """Add an emoji reaction to a Discord message."""
         if not message or not hasattr(message, "add_reaction"):
             return False
+        # A reaction is this credential's visible identity on someone else's
+        # message. Never emit one in a channel owned by another credential,
+        # even if some other path reached here.
+        if not self._discord_message_channel_owned(message):
+            return False
         try:
             await message.add_reaction(emoji)
             return True
@@ -2934,6 +3075,22 @@ class DiscordAdapter(BasePlatformAdapter):
                     channel = await self._client.fetch_channel(int(chat_id))
                 if not channel:
                     return SendResult(success=False, error=f"Channel {chat_id} not found")
+
+            # Outbound identity gate: this credential must own the target
+            # channel (or its parent, for threads). Refusing here is what
+            # stops a reply going out under the wrong bot's name when some
+            # other path routed the send to the wrong adapter.
+            if not self._discord_channel_owned(channel):
+                logger.warning(
+                    "[%s] Refusing Discord send to channel %s: owned by "
+                    "another bot credential",
+                    self.name,
+                    getattr(channel, "id", chat_id),
+                )
+                return SendResult(
+                    success=False,
+                    error="channel owned by another Discord credential",
+                )
 
             # Forum channels reject channel.send() — create a thread post instead.
             if self._is_forum_parent(channel):
@@ -4412,14 +4569,13 @@ class DiscordAdapter(BasePlatformAdapter):
                 pass
 
     def _discord_channel_ids_allowed(self, channel_ids: set[str]) -> bool:
-        """True when *channel_ids* intersect ``DISCORD_ALLOWED_CHANNELS``."""
+        """True when *channel_ids* intersect this adapter's allowed channels."""
         if not channel_ids:
             return False
-        allowed_raw = os.getenv("DISCORD_ALLOWED_CHANNELS", "").strip()
-        if not allowed_raw:
+        allowed = self._channel_policy("allowed_channels")
+        if not allowed:
             return False
-        allowed = {c.strip() for c in allowed_raw.split(",") if c.strip()}
-        if "*" in allowed:
+        if _CHANNEL_WILDCARD in allowed:
             return True
         return bool(channel_ids & allowed)
 
@@ -4559,7 +4715,7 @@ class DiscordAdapter(BasePlatformAdapter):
         allowed_roles = getattr(self, "_allowed_role_ids", set()) or set()
         if allowed_users or allowed_roles:
             return
-        if os.getenv("DISCORD_ALLOWED_CHANNELS", "").strip():
+        if self._channel_policy("allowed_channels"):
             return
         if os.getenv("DISCORD_ALLOW_ALL_USERS", "").strip().lower() in {"true", "1", "yes"}:
             return
@@ -4642,10 +4798,15 @@ class DiscordAdapter(BasePlatformAdapter):
                 else None,
             )
 
-            allowed_raw = os.getenv("DISCORD_ALLOWED_CHANNELS", "")
-            if allowed_raw:
-                allowed = {c.strip() for c in allowed_raw.split(",") if c.strip()}
-                if "*" not in allowed:
+            # Channel→credential ownership. A slash interaction reaches every
+            # authenticated bot in the guild, so a non-owner must reject here,
+            # BEFORE the command runs or an ephemeral response is produced.
+            if not self._discord_channel_is_owned(channel_keys):
+                return (False, "channel owned by another Discord credential")
+
+            allowed = self._channel_policy("allowed_channels")
+            if allowed:
+                if _CHANNEL_WILDCARD not in allowed:
                     if not channel_ids:
                         # Channel policy is configured but the interaction
                         # has no resolvable channel id. Fail closed.
@@ -4657,12 +4818,11 @@ class DiscordAdapter(BasePlatformAdapter):
                         return (False, "channel not in DISCORD_ALLOWED_CHANNELS")
 
             # Ignored beats allowed: even when a thread's parent channel
-            # is on the allowlist, an explicit DISCORD_IGNORED_CHANNELS
-            # entry on the thread or its parent rejects the interaction.
-            ignored_raw = os.getenv("DISCORD_IGNORED_CHANNELS", "")
-            if ignored_raw and channel_ids:
-                ignored = {c.strip() for c in ignored_raw.split(",") if c.strip()}
-                if "*" in ignored or (channel_keys & ignored):
+            # is on the allowlist, an explicit ignored-channels entry on the
+            # thread or its parent rejects the interaction.
+            ignored = self._channel_policy("ignored_channels")
+            if ignored and channel_ids:
+                if _CHANNEL_WILDCARD in ignored or (channel_keys & ignored):
                     return (False, "channel in DISCORD_IGNORED_CHANNELS")
 
         # ── User / role allowlist (mirrors on_message line 681) ──
@@ -6041,21 +6201,12 @@ class DiscordAdapter(BasePlatformAdapter):
         string) is preserved in the returned set so callers can short-circuit
         on wildcard membership, consistent with ``allowed_channels``.
         """
-        raw = self.config.extra.get("free_response_channels")
-        if raw is None:
-            raw = os.getenv("DISCORD_FREE_RESPONSE_CHANNELS", "")
-        if isinstance(raw, list):
-            return {str(part).strip() for part in raw if str(part).strip()}
-        # Coerce non-list scalars (str/int/float) to str before splitting.
-        # YAML parses a bare numeric value such as
-        # `free_response_channels: 1491973769726791812` as int, which was
-        # previously falling through the isinstance(str) branch and silently
-        # returning an empty set.  str() here accepts whatever scalar the YAML
-        # loader hands us without changing existing string/CSV semantics.
-        s = str(raw).strip() if raw is not None else ""
-        if s:
-            return {part.strip() for part in s.split(",") if part.strip()}
-        return set()
+        # Resolved from the per-adapter snapshot of ``PlatformConfig.extra``,
+        # falling back to the legacy env bridge only when this adapter was
+        # built without the key.  ``parse_channel_entries`` coerces non-list
+        # scalars (str/int/float) before splitting: YAML parses a bare numeric
+        # value such as `free_response_channels: 1491973769726791812` as int.
+        return set(self._channel_policy("free_response_channels"))
 
     def _raw_mentioned_user_ids(self, message: Any) -> set:
         """Extract Discord user-mention IDs directly from raw message content.
@@ -7451,17 +7602,15 @@ class DiscordAdapter(BasePlatformAdapter):
             channel_keys = self._discord_channel_keys(message, parent_channel_id)
 
             # Check allowed channels - if set, only respond in these channels
-            allowed_channels_raw = os.getenv("DISCORD_ALLOWED_CHANNELS", "")
-            if allowed_channels_raw:
-                allowed_channels = {ch.strip() for ch in allowed_channels_raw.split(",") if ch.strip()}
-                if "*" not in allowed_channels and not (channel_keys & allowed_channels):
+            allowed_channels = self._channel_policy("allowed_channels")
+            if allowed_channels:
+                if _CHANNEL_WILDCARD not in allowed_channels and not (channel_keys & allowed_channels):
                     logger.debug("[%s] Ignoring message in non-allowed channel: %s", self.name, channel_keys)
                     return False
 
             # Check ignored channels - never respond even when mentioned
-            ignored_channels_raw = os.getenv("DISCORD_IGNORED_CHANNELS", "")
-            ignored_channels = {ch.strip() for ch in ignored_channels_raw.split(",") if ch.strip()}
-            if "*" in ignored_channels or (channel_keys & ignored_channels):
+            ignored_channels = self._channel_policy("ignored_channels")
+            if _CHANNEL_WILDCARD in ignored_channels or (channel_keys & ignored_channels):
                 logger.debug("[%s] Ignoring message in ignored channel: %s", self.name, channel_keys)
                 return False
 
@@ -7499,8 +7648,7 @@ class DiscordAdapter(BasePlatformAdapter):
         # no_thread_channels: channels where bot responds directly without thread.
         auto_threaded_channel = None
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
-            no_thread_channels_raw = os.getenv("DISCORD_NO_THREAD_CHANNELS", "")
-            no_thread_channels = {ch.strip() for ch in no_thread_channels_raw.split(",") if ch.strip()}
+            no_thread_channels = self._channel_policy("no_thread_channels")
             skip_thread = bool(channel_keys & no_thread_channels) or is_free_channel
             auto_thread = os.getenv("DISCORD_AUTO_THREAD", "true").lower() in {"true", "1", "yes"}
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
@@ -9632,30 +9780,27 @@ def interactive_setup() -> None:
 
 
 def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
-    """Translate ``config.yaml`` ``discord:`` keys into env vars.
+    """Translate ``config.yaml`` ``discord:`` keys into adapter configuration.
 
     Implements the ``apply_yaml_config_fn`` contract (#24836).  Mirrors the
     legacy ``discord_cfg`` block that used to live in
     ``gateway/config.py::load_gateway_config()`` before this migration.
 
-    The DiscordAdapter reads its runtime configuration via ``os.getenv()``
-    throughout the connect / handle code paths (``DISCORD_ALLOWED_USERS``,
-    ``DISCORD_REQUIRE_MENTION``, ``DISCORD_FREE_RESPONSE_CHANNELS``,
-    ``DISCORD_AUTO_THREAD``, ``DISCORD_REACTIONS``,
-    ``DISCORD_IGNORED_CHANNELS``, ``DISCORD_ALLOWED_CHANNELS``,
-    ``DISCORD_NO_THREAD_CHANNELS``, ``DISCORD_HISTORY_BACKFILL``,
-    ``DISCORD_HISTORY_BACKFILL_LIMIT``, ``DISCORD_ALLOW_MENTION_*``,
-    ``DISCORD_REPLY_TO_MODE``, ``DISCORD_THREAD_REQUIRE_MENTION``,
-    ``DISCORD_BOTS_REQUIRE_INLINE_MENTION``).
-    Rather than rewrite ~50 call sites inside the adapter to read from
-    ``PlatformConfig.extra`` instead, this hook keeps the existing
-    env-driven model and merely owns the YAML→env translation here, next to
-    the adapter that consumes it.
+    Behaviour-shaping keys that are NOT channel policy (``require_mention``,
+    ``auto_thread``, ``reactions``, ``history_backfill``, ``allow_mentions.*``,
+    ``reply_to_mode``, …) still go through the ``DISCORD_*`` env bridge, which
+    the adapter reads via ``os.getenv()``.
 
-    ``PlatformConfig.extra`` is the per-adapter source of truth for liveness
-    settings, which keeps multiplexed profiles isolated. The legacy env bridge
-    remains only for existing callers that construct adapters without config
-    extras. Returns canonical WebSocket liveness settings to seed that extra.
+    **Channel policy does not.** ``free_response_channels``,
+    ``ignored_channels``, ``allowed_channels``, ``no_thread_channels`` and
+    ``owned_channels`` are returned in the seeded ``PlatformConfig.extra``
+    instead. ``os.environ`` is process-global; a multiplexing gateway runs one
+    Discord adapter per profile in one process, so writing channel policy into
+    the environment gave every authenticated bot credential the SAME admission
+    policy and made all of them answer the same message. ``PlatformConfig.extra``
+    is per-adapter, which keeps multiplexed profiles isolated; the adapter
+    snapshots it at construction. The legacy env bridge for those keys remains
+    readable only for callers that construct an adapter with no config extras.
     """
     if "require_mention" in discord_cfg and not os.getenv("DISCORD_REQUIRE_MENTION"):
         os.environ["DISCORD_REQUIRE_MENTION"] = str(discord_cfg["require_mention"]).lower()
@@ -9685,11 +9830,6 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     )
     if approval_mentions_cfg is not None and not os.getenv("DISCORD_APPROVAL_MENTIONS"):
         os.environ["DISCORD_APPROVAL_MENTIONS"] = str(approval_mentions_cfg).lower()
-    frc = discord_cfg.get("free_response_channels")
-    if frc is not None and not os.getenv("DISCORD_FREE_RESPONSE_CHANNELS"):
-        if isinstance(frc, list):
-            frc = ",".join(str(v) for v in frc)
-        os.environ["DISCORD_FREE_RESPONSE_CHANNELS"] = str(frc)
     if "auto_thread" in discord_cfg and not os.getenv("DISCORD_AUTO_THREAD"):
         os.environ["DISCORD_AUTO_THREAD"] = str(discord_cfg["auto_thread"]).lower()
     if "reactions" in discord_cfg and not os.getenv("DISCORD_REACTIONS"):
@@ -9698,24 +9838,34 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     backfill_cfg = discord_cfg.get("missed_message_backfill")
     if isinstance(backfill_cfg, dict):
         seeded_extra["missed_message_backfill"] = dict(backfill_cfg)
-    # ignored_channels: channels where bot never responds (even when mentioned)
-    ic = discord_cfg.get("ignored_channels")
-    if ic is not None and not os.getenv("DISCORD_IGNORED_CHANNELS"):
-        if isinstance(ic, list):
-            ic = ",".join(str(v) for v in ic)
-        os.environ["DISCORD_IGNORED_CHANNELS"] = str(ic)
-    # allowed_channels: if set, bot ONLY responds in these channels (whitelist)
-    ac = discord_cfg.get("allowed_channels")
-    if ac is not None and not os.getenv("DISCORD_ALLOWED_CHANNELS"):
-        if isinstance(ac, list):
-            ac = ",".join(str(v) for v in ac)
-        os.environ["DISCORD_ALLOWED_CHANNELS"] = str(ac)
-    # no_thread_channels: channels where bot responds directly without creating thread
-    ntc = discord_cfg.get("no_thread_channels")
-    if ntc is not None and not os.getenv("DISCORD_NO_THREAD_CHANNELS"):
-        if isinstance(ntc, list):
-            ntc = ",".join(str(v) for v in ntc)
-        os.environ["DISCORD_NO_THREAD_CHANNELS"] = str(ntc)
+    # Channel policy is per-adapter state, NOT process-global state.
+    #
+    # These four keys used to be written into ``os.environ``. In a
+    # multiplexing gateway every profile's config load wrote into the SAME
+    # environment and every DiscordAdapter then read it back during ingress,
+    # so N authenticated bot credentials shared one admission policy and all
+    # of them answered the same message. Seed ``PlatformConfig.extra``
+    # instead: the adapter snapshots it at construction (see
+    # ``channel_policy.resolve_channel_policy``) and never consults the
+    # process environment for a key it was configured with.
+    #
+    # ``owned_channels`` rides the same path — it binds each channel to
+    # exactly one bot credential.
+    for _yaml_key in (
+        "free_response_channels",
+        "ignored_channels",
+        "allowed_channels",
+        "no_thread_channels",
+        "owned_channels",
+    ):
+        if _yaml_key in platform_extra_cfg:
+            # An explicit ``platforms.discord.extra`` entry already reaches
+            # PlatformConfig.extra through normal parsing and outranks the
+            # top-level ``discord:`` shorthand.
+            continue
+        _value = discord_cfg.get(_yaml_key)
+        if _value is not None:
+            seeded_extra[_yaml_key] = _value
     # history_backfill: recover missed channel messages for shared sessions
     # when require_mention is active.  Fetches messages between bot turns
     # and prepends them to the user message for context.
