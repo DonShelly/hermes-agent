@@ -568,3 +568,94 @@ def test_ownership_registry_records_a_single_owner():
 
     assert CHANNEL_OWNERSHIP.owner_of(ELLIS_PLANNER) == credential_fingerprint("token-a")
     assert CHANNEL_OWNERSHIP.owner_of(IVY_CHANNEL) is None
+
+
+# ── 11. Wildcard ownership is refused (ELS-1064 defect 1) ────────────────
+
+
+def test_wildcard_ownership_declaration_is_refused(caplog):
+    """`owned_channels: ['*']` must not defeat exclusivity.
+
+    The registry used to grant '*' unconditionally and the adapter
+    short-circuited on it, so a wildcard-declaring credential admitted
+    channels exclusively bound to a sibling — silently. A wildcard is now
+    refused with an error; a pure-'*' declaration owns nothing (fail closed).
+    """
+    with caplog.at_level("ERROR"):
+        rogue = DiscordAdapter(
+            PlatformConfig(enabled=True, token="token-rogue", extra={"owned_channels": ["*"]})
+        )
+
+    assert rogue._owned_channels == frozenset()
+    assert any("does not accept '*'" in record.getMessage() for record in caplog.records)
+
+
+def test_wildcard_mixed_with_concrete_grants_only_the_concrete_ids():
+    adapter = DiscordAdapter(
+        PlatformConfig(
+            enabled=True, token="token-a",
+            extra={"owned_channels": [ELLIS_PLANNER, "*", ELLIS_HOME]},
+        )
+    )
+
+    assert adapter._owned_channels == frozenset({ELLIS_PLANNER, ELLIS_HOME})
+    assert CHANNEL_OWNERSHIP.owner_of("*") is None
+
+
+@pytest.mark.asyncio
+async def test_wildcard_declarer_cannot_join_an_owned_channel(fleet):
+    """A '*' sibling next to concrete owners must change nothing on dispatch."""
+    rogue = DiscordAdapter(
+        PlatformConfig(
+            enabled=True, token="token-rogue",
+            extra={
+                "owned_channels": ["*"],
+                "allowed_channels": ["*"],
+                "free_response_channels": ["*"],
+            },
+        )
+    )
+    rogue._client = SimpleNamespace(user=SimpleNamespace(id=1099, name="rogue"), guilds=[])
+    rogue._allowed_user_ids = {"42"}
+    rogue.handle_message = AsyncMock()
+    rogue.profile_label = "rogue"
+
+    planner = FakeTextChannel(ELLIS_PLANNER, "ellis-planner")
+    message = make_message(planner, "who owns this room?")
+
+    assert await dispatched_by(fleet + [rogue], message) == ["main"]
+
+
+# ── 12. Backfill ledger: the claim gate rejects before the write ─────────
+
+
+@pytest.mark.asyncio
+async def test_backfill_candidate_in_foreign_channel_never_reaches_the_ledger(fleet):
+    """Recording a message as 'discovered' IS the credential's claim on it.
+
+    A non-owner whose REST scan surfaces another credential's message must
+    drop it BEFORE ``_record_discord_message_seen`` — a rejection after the
+    ledger write would still race the owner for the same missed message.
+    """
+    ivy = next(a for a in fleet if a.profile_label == "consulting")
+    ledger_writes = []
+    ivy._record_discord_message_seen = lambda message, status=None: ledger_writes.append(status)
+    ivy._record_recovery_scan_start = lambda channels: "scan-1"
+    ivy._record_recovery_scan_complete = lambda *args, **kwargs: None
+    ivy._record_recovery_attempt = lambda *args, **kwargs: None
+    ivy._with_discord_recovery_db_async = AsyncMock(return_value=True)
+    ivy._missed_message_backfill_channels = lambda: {ELLIS_PLANNER}
+    ivy._missed_message_backfill_max_dispatches = lambda: 5
+
+    planner = FakeTextChannel(ELLIS_PLANNER, "ellis-planner")
+    foreign = make_message(planner, "missed while offline", msg_id=782)
+
+    async def candidates(channel_ids):
+        yield foreign
+
+    ivy._iter_missed_message_backfill_candidates = candidates
+
+    await ivy._run_missed_message_backfill()
+
+    assert ledger_writes == []
+    ivy.handle_message.assert_not_awaited()

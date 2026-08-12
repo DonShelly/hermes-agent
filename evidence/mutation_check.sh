@@ -56,3 +56,9 @@ run_case "M6 — per-adapter policy snapshot removed (env wins again)" \
 
 run_case "M7 — registry exclusivity removed (both credentials own it)" \
   perl -0pi -e 's/                owner = self\._owners\.get\(channel\)\n                if owner is None or owner == fingerprint:/                owner = None\n                if owner is None or owner == fingerprint:/' "$POLICY"
+
+run_case "M8 — backfill ledger-claim gate removed" \
+  perl -0pi -e 's/                if not self\._discord_message_channel_owned\(message\):\n                    continue\n//' "$ADAPTER"
+
+run_case "M9 — wildcard refusal in claim() removed (star granted again)" \
+  perl -0pi -e 's/        if WILDCARD in declared:\n(.|\n)*?c != WILDCARD\)\n//' "$POLICY"

@@ -1111,12 +1111,13 @@ class DiscordAdapter(BasePlatformAdapter):
         Returns True unconditionally when ownership is not configured, so
         single-credential deployments are unaffected. When ownership IS
         configured the check fails closed: an unresolvable channel (empty
-        key set) is not owned.
+        key set) is not owned. Ownership is always an explicit set — a
+        wildcard declaration is refused at claim time (see
+        ``channel_policy.ChannelOwnershipRegistry.claim``), so there is
+        deliberately no wildcard short-circuit here.
         """
         owned = self._discord_owned_channels()
         if owned is None:
-            return True
-        if _CHANNEL_WILDCARD in owned:
             return True
         return bool(set(channel_keys) & owned)
 
@@ -2152,7 +2153,7 @@ class DiscordAdapter(BasePlatformAdapter):
         race to claim the same missed messages.
         """
         owned = self._discord_owned_channels()
-        if owned is None or _CHANNEL_WILDCARD in owned:
+        if owned is None:
             return channels
         if _CHANNEL_WILDCARD in channels:
             return set(owned)

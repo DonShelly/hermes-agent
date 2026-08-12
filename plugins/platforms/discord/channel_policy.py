@@ -27,7 +27,9 @@ Two mechanisms fix that, and they are deliberately separate:
     declare ``extra.owned_channels``; the registry grants a declaration only
     when no OTHER credential already owns that channel. The grant is resolved
     once, at construction, and handed back as a frozen set — so ingress never
-    reads shared mutable state to decide ownership.
+    reads shared mutable state to decide ownership. Ownership is an explicit,
+    exclusive partition: a ``"*"`` entry is refused (loudly), because a
+    wildcard owner would admit channels its siblings exclusively own.
 """
 
 from __future__ import annotations
@@ -139,6 +141,19 @@ class ChannelOwnershipRegistry:
     ) -> frozenset:
         """Bind *channels* to *fingerprint*; return the channels granted."""
         declared = parse_channel_entries(list(channels))
+        if WILDCARD in declared:
+            # Ownership is an exclusive partition; a wildcard owner would
+            # admit, react, answer and send in channels exclusively bound to
+            # a sibling credential — the exact race this module exists to
+            # close. Refuse it loudly; a pure-'*' declaration therefore owns
+            # nothing and the adapter fails closed in guild channels.
+            logger.error(
+                "[%s] Discord owned_channels does not accept '*': ownership "
+                "binds each channel to exactly one bot credential. Ignoring "
+                "the wildcard entry; declare an explicit channel list.",
+                adapter_name,
+            )
+            declared = frozenset(c for c in declared if c != WILDCARD)
         if fingerprint is None:
             # No discoverable credential (never happens for a connectable
             # Discord adapter — connect() requires a bot token). Nothing can
@@ -148,11 +163,6 @@ class ChannelOwnershipRegistry:
         granted = set()
         with self._lock:
             for channel in declared:
-                if channel == WILDCARD:
-                    # A wildcard cannot be exclusive; keep it for the
-                    # declaring adapter without reserving every channel.
-                    granted.add(channel)
-                    continue
                 owner = self._owners.get(channel)
                 if owner is None or owner == fingerprint:
                     self._owners[channel] = fingerprint
