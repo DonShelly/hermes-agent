@@ -1,58 +1,149 @@
 #!/usr/bin/env bash
-# Mutation check: remove each ownership safeguard individually and prove it
-# produces a DISTINCT behavioural failure. Run from the repo root.
+# Mutation check: remove each ownership safeguard individually and prove the
+# suite notices. A safeguard that can be deleted with the suite still green is
+# an untested safeguard, and this script exists to make that impossible to
+# claim by accident. Run from the repo root.
 #
 #   evidence/mutation_check.sh <path-to-python>
 #
 # Each mutation is applied to a scratch copy of the tree, exercised with the
-# focused suite plus the standalone reproduction, then reverted.
+# focused suite plus the standalone reproduction, then thrown away. Every case
+# prints CAUGHT or SURVIVED, and the run exits non-zero if any mutant survives
+# or if any mutation failed to apply — a mutation whose anchor no longer
+# matches is silently no coverage at all, which is how M8/M9/M10 below were
+# missed the first time round (ELS-1064).
 set -uo pipefail
 
-PY="${1:-python3}"
+# Absolute, and resolved before the first chdir: every case runs inside a
+# scratch copy of the tree, so a relative interpreter path silently fails to
+# execute there and turns every mutant into a bogus CAUGHT.
+PY="$(command -v "${1:-python3}" || true)"
+if [ -z "$PY" ]; then
+  echo "usage: $0 <path-to-python>   (interpreter not found: ${1:-python3})" >&2
+  exit 2
+fi
+PY="$(cd "$(dirname "$PY")" && pwd)/$(basename "$PY")"
 SRC="$(pwd)"
 ADAPTER="plugins/platforms/discord/adapter.py"
 POLICY="plugins/platforms/discord/channel_policy.py"
+SUITE="tests/gateway/test_discord_identity_isolation.py"
+
+survivors=()
+unapplied=()
 
 run_case() {
   local name="$1"; shift
-  local work
+  local target="$1"; shift
+  local work rc suite_out repro_out before after
   work="$(mktemp -d)"
   tar -c --exclude=.git --exclude=__pycache__ --exclude='*.pyc' -C "$SRC" . \
     | tar -x -C "$work"
-  ( cd "$work" && "$@" )
+
   echo "=============================================================="
   echo "MUTATION: $name"
   echo "--------------------------------------------------------------"
-  ( cd "$work" && HERMES_HOME="$(mktemp -d)" PYTHONPATH=. "$PY" -m pytest \
-      tests/gateway/test_discord_identity_isolation.py -q -p no:randomly 2>&1 \
-      | tail -n 12 )
+
+  if [ "$target" = "none" ]; then
+    :
+  else
+    before="$(md5sum "$work/$target" | cut -d' ' -f1)"
+    ( cd "$work" && "$@" )
+    after="$(md5sum "$work/$target" | cut -d' ' -f1)"
+    if [ "$before" = "$after" ]; then
+      echo "!! MUTATION DID NOT APPLY — anchor no longer matches $target"
+      unapplied+=("$name")
+      rm -rf "$work"
+      echo
+      return
+    fi
+  fi
+
+  suite_out="$( cd "$work" && HERMES_HOME="$(mktemp -d)" PYTHONDONTWRITEBYTECODE=1 \
+      PYTHONPATH=. "$PY" -m pytest "$SUITE" -q -p no:cacheprovider --no-header 2>&1 )"
+  rc=$?
+  echo "$suite_out" | tail -n 12
   echo "-- standalone reproduction --"
-  ( cd "$work" && HERMES_HOME="$(mktemp -d)" PYTHONPATH=. "$PY" \
-      evidence/discord_identity_race_repro.py 2>&1 | grep -E "^(FAIL|PASS)|^  - " | head -n 15 )
+  repro_out="$( cd "$work" && HERMES_HOME="$(mktemp -d)" PYTHONDONTWRITEBYTECODE=1 \
+      PYTHONPATH=. "$PY" evidence/discord_identity_race_repro.py 2>&1 )"
+  local repro_rc=$?
+  echo "$repro_out" | grep -E "^(FAIL|PASS)|^  - " | head -n 15
+
+  if [ "$target" = "none" ]; then
+    if [ $rc -eq 0 ] && [ $repro_rc -eq 0 ]; then
+      echo ">> CONTROL GREEN"
+    else
+      # Abort rather than continue: with a red control every mutant "fails"
+      # for the same unrelated reason and the whole run reads as full
+      # coverage while proving nothing.
+      echo ">> CONTROL RED — aborting; a mutation run on a red tree proves nothing"
+      echo "$suite_out" | tail -n 20
+      rm -rf "$work"
+      exit 2
+    fi
+  elif [ $rc -ne 0 ] || [ $repro_rc -ne 0 ]; then
+    echo ">> CAUGHT"
+  else
+    echo ">> SURVIVED — this safeguard is not covered by any test"
+    survivors+=("$name")
+  fi
   rm -rf "$work"
   echo
 }
 
 echo "### CONTROL: unmutated tree"
-run_case "none (control)" true
+run_case "none (control)" none true
 
-run_case "M1 — ingress admission gate removed" \
+run_case "M1 — ingress admission gate removed" "$ADAPTER" \
   perl -0pi -e 's/        if not self\._discord_message_channel_owned\(message\):\n            return False, False\n//' "$ADAPTER"
 
-run_case "M2 — slash authorization gate removed" \
+run_case "M2 — slash authorization gate removed" "$ADAPTER" \
   perl -0pi -e 's/            if not self\._discord_channel_is_owned\(channel_keys\):\n                return \(False, "channel owned by another Discord credential"\)\n//' "$ADAPTER"
 
-run_case "M3 — reaction gate removed" \
+run_case "M3 — reaction gate removed" "$ADAPTER" \
   perl -0pi -e 's/        if not self\._discord_message_channel_owned\(message\):\n            return False\n        try:\n            await message\.add_reaction/        try:\n            await message.add_reaction/' "$ADAPTER"
 
-run_case "M4 — backfill scan restriction removed" \
+run_case "M4 — backfill scan restriction removed" "$ADAPTER" \
   perl -0pi -e 's/    def _restrict_to_owned_channels\(self, channels: set\) -> set:/    def _restrict_to_owned_channels(self, channels: set) -> set:\n        return channels/' "$ADAPTER"
 
-run_case "M5 — outbound send gate removed" \
+run_case "M5 — outbound send gate removed" "$ADAPTER" \
   perl -0pi -e 's/            if not self\._discord_channel_owned\(channel\):\n(.|\n)*?                \)\n\n            # Forum channels/            # Forum channels/' "$ADAPTER"
 
-run_case "M6 — per-adapter policy snapshot removed (env wins again)" \
+run_case "M6 — per-adapter policy snapshot removed (env wins again)" "$POLICY" \
   perl -0pi -e 's/    if snapshot is not None:\n        configured = snapshot\.get\(key\)\n        if configured is not None:\n            return configured\n//' "$POLICY"
 
-run_case "M7 — registry exclusivity removed (both credentials own it)" \
+run_case "M7 — registry exclusivity removed (both credentials own it)" "$POLICY" \
   perl -0pi -e 's/                owner = self\._owners\.get\(channel\)\n                if owner is None or owner == fingerprint:/                owner = None\n                if owner is None or owner == fingerprint:/' "$POLICY"
+
+# ── Added in ELS-1064 remediation: the three safeguards that previously had
+# no mutant at all, and so could each have been deleted with the suite green.
+
+run_case "M8 — backfill ledger-claim gate removed" "$ADAPTER" \
+  perl -0pi -e 's/                if not self\._discord_message_channel_owned\(message\):\n                    continue\n                scanned \+= 1/                scanned += 1/' "$ADAPTER"
+
+run_case "M9 — wildcard ownership refusal removed" "$POLICY" \
+  perl -0pi -e 's/        if WILDCARD in declared:\n(.|\n)*?            declared = frozenset\(declared - \{WILDCARD\}\)\n//' "$POLICY"
+
+# Target the ADAPTER half deliberately: if the policy half fails to apply the
+# wildcard never reaches the granted set, the restored short-circuit is dead
+# code, and the mutant is reported as SURVIVED rather than quietly passing.
+run_case "M9b — full cc97a52 wildcard behaviour restored (refusal + short-circuit)" "$ADAPTER" \
+  bash -c "perl -0pi -e 's/        if WILDCARD in declared:\n(.|\n)*?            declared = frozenset\(declared - \{WILDCARD\}\)\n//' '$POLICY' && \
+           perl -0pi -e 's/        owned = self\._discord_owned_channels\(\)\n        if owned is None:\n            return True\n        return bool\(set\(channel_keys\) & owned\)/        owned = self._discord_owned_channels()\n        if owned is None:\n            return True\n        if _CHANNEL_WILDCARD in owned:\n            return True\n        return bool(set(channel_keys) & owned)/' '$ADAPTER'"
+
+run_case "M10 — typing-indicator identity gate removed" "$ADAPTER" \
+  perl -0pi -e 's/        if not self\._discord_cached_chat_id_owned\(chat_id\):\n(.|\n)*?            return\n        # Don.t start a duplicate loop/        # Do not start a duplicate loop/' "$ADAPTER"
+
+echo "=============================================================="
+if [ ${#unapplied[@]} -gt 0 ]; then
+  echo "MUTATIONS THAT FAILED TO APPLY (no coverage proved):"
+  printf '  - %s\n' "${unapplied[@]}"
+fi
+if [ ${#survivors[@]} -gt 0 ]; then
+  echo "SURVIVING MUTANTS (untested safeguards):"
+  printf '  - %s\n' "${survivors[@]}"
+  exit 1
+fi
+if [ ${#unapplied[@]} -gt 0 ]; then
+  exit 1
+fi
+echo "ALL MUTANTS CAUGHT — every ownership safeguard is covered."

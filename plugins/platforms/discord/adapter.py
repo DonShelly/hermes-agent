@@ -1116,11 +1116,14 @@ class DiscordAdapter(BasePlatformAdapter):
         single-credential deployments are unaffected. When ownership IS
         configured the check fails closed: an unresolvable channel (empty
         key set) is not owned.
+
+        Ownership is by explicit channel id only — there is deliberately no
+        wildcard branch here. ``ChannelOwnershipRegistry.claim`` refuses a
+        wildcard declaration, so ``owned`` never contains one; matching by
+        intersection means a stray ``"*"`` could not grant anything anyway.
         """
         owned = self._discord_owned_channels()
         if owned is None:
-            return True
-        if _CHANNEL_WILDCARD in owned:
             return True
         return bool(set(channel_keys) & owned)
 
@@ -1141,6 +1144,28 @@ class DiscordAdapter(BasePlatformAdapter):
             channel, self._get_parent_channel_id(channel)
         )
         return self._discord_channel_is_owned(keys)
+
+    def _discord_cached_chat_id_owned(self, chat_id: Any) -> bool:
+        """Ownership check for a bare chat id, using only the client cache.
+
+        Used by fire-and-forget surfaces such as the typing indicator, which
+        have an id rather than a channel object and must not pay a REST fetch.
+        Resolution failure returns True: this check exists to suppress a
+        provably wrong indicator, not to gate on the cache being warm.
+        """
+        if self._discord_owned_channels() is None:
+            return True
+        client = getattr(self, "_client", None)
+        getter = getattr(client, "get_channel", None)
+        if getter is None:
+            return True
+        try:
+            channel = getter(int(chat_id))
+        except (TypeError, ValueError):
+            return True
+        if channel is None:
+            return True
+        return self._discord_channel_owned(channel)
 
     def _discord_message_channel_owned(self, message: Any) -> bool:
         """Ownership check for an inbound message, logged once per rejection."""
@@ -2154,9 +2179,13 @@ class DiscordAdapter(BasePlatformAdapter):
         Backfill is a REST scan, not a gateway event: without this every
         credential would re-scan every channel in the shared allowlist and
         race to claim the same missed messages.
+
+        The wildcard below is the backfill *scan target* ``channels: "*"``,
+        not an ownership claim: "scan everything" is narrowed to "scan
+        everything I own". ``owned`` itself never contains a wildcard.
         """
         owned = self._discord_owned_channels()
-        if owned is None or _CHANNEL_WILDCARD in owned:
+        if owned is None:
             return channels
         if _CHANNEL_WILDCARD in channels:
             return set(owned)
@@ -5196,6 +5225,21 @@ class DiscordAdapter(BasePlatformAdapter):
         hit.  Only CancelledError (from stop_typing) stops the loop.
         """
         if not self._client:
+            return
+        # A typing indicator is published under this bot's name, so it leaks
+        # identity exactly like a message does: "<sibling> is typing…" in a
+        # channel another credential owns is the same defect as answering
+        # there. Cache-only resolution on purpose — a channel this credential
+        # cannot see is one it cannot type in either, so an unresolvable id
+        # keeps the pre-existing behaviour instead of silencing DMs on a cold
+        # cache.
+        if not self._discord_cached_chat_id_owned(chat_id):
+            logger.debug(
+                "[%s] Suppressing Discord typing indicator for channel %s: "
+                "owned by another bot credential",
+                self.name,
+                chat_id,
+            )
             return
         # Don't start a duplicate loop
         if chat_id in self._typing_tasks:

@@ -28,6 +28,13 @@ Two mechanisms fix that, and they are deliberately separate:
     when no OTHER credential already owns that channel. The grant is resolved
     once, at construction, and handed back as a frozen set — so ingress never
     reads shared mutable state to decide ownership.
+
+``owned_channels`` takes explicit channel ids ONLY. ``"*"`` is a legitimate
+value for the admission keys above (``allowed_channels`` and friends), so it is
+the obvious thing to copy into ``owned_channels`` — but "I own everything" is
+the negation of exclusive ownership, and honouring it would hand every channel
+back to every credential that wrote it. The registry therefore refuses a
+wildcard ownership declaration and logs it; see :meth:`ChannelOwnershipRegistry.claim`.
 """
 
 from __future__ import annotations
@@ -124,6 +131,10 @@ class ChannelOwnershipRegistry:
     Re-claiming with the same fingerprint is idempotent, so the gateway's
     rebuild-on-fatal-error path (a fresh adapter for the same bot token) keeps
     its channels instead of losing them to its own dead predecessor.
+
+    A ``"*"`` entry is refused outright: ownership is exclusive, so there is no
+    coherent grant for "every channel", and accepting one would silently
+    re-open the identity race for every channel another credential owns.
     """
 
     def __init__(self) -> None:
@@ -139,6 +150,20 @@ class ChannelOwnershipRegistry:
     ) -> frozenset:
         """Bind *channels* to *fingerprint*; return the channels granted."""
         declared = parse_channel_entries(list(channels))
+        if WILDCARD in declared:
+            # Refused, not honoured: a wildcard owner owns every channel every
+            # other credential owns, which is the race this registry exists to
+            # close. The remaining explicit ids are still granted, so a profile
+            # written as ["*", <ids>] keeps the ids and loses only the wildcard.
+            logger.error(
+                "[%s] Ignoring '%s' in platforms.discord.extra.owned_channels: "
+                "channel ownership is exclusive and cannot be claimed with a "
+                "wildcard. List the channel ids this credential owns, or omit "
+                "owned_channels entirely to leave ownership unconfigured.",
+                adapter_name,
+                WILDCARD,
+            )
+            declared = frozenset(declared - {WILDCARD})
         if fingerprint is None:
             # No discoverable credential (never happens for a connectable
             # Discord adapter — connect() requires a bot token). Nothing can
@@ -148,11 +173,6 @@ class ChannelOwnershipRegistry:
         granted = set()
         with self._lock:
             for channel in declared:
-                if channel == WILDCARD:
-                    # A wildcard cannot be exclusive; keep it for the
-                    # declaring adapter without reserving every channel.
-                    granted.add(channel)
-                    continue
                 owner = self._owners.get(channel)
                 if owner is None or owner == fingerprint:
                     self._owners[channel] = fingerprint
