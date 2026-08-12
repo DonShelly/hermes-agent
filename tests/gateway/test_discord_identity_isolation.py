@@ -337,6 +337,70 @@ def test_backfill_wildcard_scan_collapses_to_owned_channels(fleet):
 
 
 @pytest.mark.asyncio
+async def test_backfill_claim_is_refused_before_the_ledger_write(fleet):
+    """A non-owner must not record 'discovered' — that write IS the claim.
+
+    Scan scope alone is not enough: ``_iter_missed_message_backfill_candidates``
+    walks thread history under a scanned channel and can surface a message from
+    a channel this credential does not own. The gate has to sit inside the loop,
+    ahead of the durable ledger write, or two credentials both claim the message
+    and only the dedup store decides who answers.
+    """
+    ivy = next(a for a in fleet if a.profile_label == "consulting")
+    planner = FakeTextChannel(ELLIS_PLANNER, "ellis-planner")
+    foreign = make_message(planner, "missed while offline", msg_id=7801)
+
+    recorded = []
+    ivy._record_discord_message_seen = lambda message, *, status: recorded.append(status)
+    ivy._missed_message_backfill_enabled = lambda: True
+    ivy._missed_message_backfill_channels = lambda: {ELLIS_PLANNER}
+    ivy._record_recovery_scan_start = lambda channels: "scan-1"
+    ivy._record_recovery_scan_complete = lambda *args, **kwargs: None
+    ivy._record_recovery_attempt = lambda *args, **kwargs: None
+    ivy._with_discord_recovery_db_async = AsyncMock(return_value=True)
+    ivy._dispatch_recovered_message = AsyncMock(return_value=True)
+
+    async def _candidates(_channels):
+        yield foreign
+
+    ivy._iter_missed_message_backfill_candidates = _candidates
+
+    await ivy._run_missed_message_backfill()
+
+    assert recorded == [], f"a non-owner claimed the message in the ledger: {recorded}"
+    ivy._dispatch_recovered_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_backfill_owner_still_claims_and_dispatches(fleet):
+    """The mirror of the test above: the gate must not silence the owner."""
+    ellis = next(a for a in fleet if a.profile_label == "main")
+    planner = FakeTextChannel(ELLIS_PLANNER, "ellis-planner")
+    mine = make_message(planner, "missed while offline", msg_id=7802)
+
+    recorded = []
+    ellis._record_discord_message_seen = lambda message, *, status: recorded.append(status)
+    ellis._missed_message_backfill_enabled = lambda: True
+    ellis._missed_message_backfill_channels = lambda: {ELLIS_PLANNER}
+    ellis._record_recovery_scan_start = lambda channels: "scan-1"
+    ellis._record_recovery_scan_complete = lambda *args, **kwargs: None
+    ellis._record_recovery_attempt = lambda *args, **kwargs: None
+    ellis._with_discord_recovery_db_async = AsyncMock(return_value=True)
+    ellis._should_backfill_discord_message = AsyncMock(return_value=True)
+    ellis._dispatch_recovered_message = AsyncMock(return_value=True)
+
+    async def _candidates(_channels):
+        yield mine
+
+    ellis._iter_missed_message_backfill_candidates = _candidates
+
+    await ellis._run_missed_message_backfill()
+
+    assert recorded == ["discovered"]
+    ellis._dispatch_recovered_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_backfill_dispatch_only_by_owner(fleet):
     planner = FakeTextChannel(ELLIS_PLANNER, "ellis-planner")
     message = make_message(planner, "did anyone see this?", msg_id=781)
@@ -568,3 +632,138 @@ def test_ownership_registry_records_a_single_owner():
 
     assert CHANNEL_OWNERSHIP.owner_of(ELLIS_PLANNER) == credential_fingerprint("token-a")
     assert CHANNEL_OWNERSHIP.owner_of(IVY_CHANNEL) is None
+
+
+# ── 11. A wildcard cannot own a channel ──────────────────────────────────
+#
+# ``"*"`` is the documented value for every OTHER channel key
+# (allowed/free_response/no_thread), so copying it into ``owned_channels`` is
+# the natural mistake to make on a new profile. Honouring it would grant one
+# credential every channel every sibling owns — the exact production race,
+# re-opened by a single character of config.
+
+
+@pytest.mark.asyncio
+async def test_wildcard_declaration_cannot_take_an_owned_channel(caplog):
+    """The decisive case: a wildcard sibling must not answer in Ellis planner."""
+    ellis = build_adapter("main", bot_user_id=1000)
+    with caplog.at_level("ERROR"):
+        rogue = build_adapter(
+            "nyxia", bot_user_id=1003, extra={"owned_channels": ["*"]}
+        )
+
+    assert ellis._owned_channels == frozenset(CREDENTIALS["main"])
+    assert rogue._owned_channels == frozenset()
+    assert any("owned_channels" in record.getMessage() for record in caplog.records), (
+        "a wildcard ownership claim was accepted without an error log"
+    )
+
+    planner = FakeTextChannel(ELLIS_PLANNER, "ellis-planner")
+    message = make_message(planner, "status?", msg_id=880)
+
+    assert await dispatched_by([ellis, rogue], message) == ["main"]
+
+
+def test_wildcard_declaration_never_reaches_the_owned_set():
+    """No path may leave ``"*"`` in the granted set, whatever else is declared."""
+    mixed = DiscordAdapter(
+        PlatformConfig(
+            enabled=True, token="token-mixed",
+            extra={"owned_channels": ["*", IVY_CHANNEL]},
+        )
+    )
+
+    assert mixed._owned_channels == frozenset({IVY_CHANNEL})
+    assert CHANNEL_OWNERSHIP.owner_of("*") is None
+
+
+def test_wildcard_owner_does_not_widen_the_backfill_scan():
+    """Scan scope follows the granted set, so a wildcard scans nothing."""
+    rogue = build_adapter("nyxia", bot_user_id=1003, extra={"owned_channels": ["*"]})
+    rogue.config.extra["missed_message_backfill"] = {"enabled": True, "channels": "*"}
+
+    assert rogue._missed_message_backfill_channels() == set()
+
+
+@pytest.mark.asyncio
+async def test_wildcard_owner_cannot_send_into_another_credentials_channel():
+    ellis = build_adapter("main", bot_user_id=1000)
+    rogue = build_adapter("nyxia", bot_user_id=1003, extra={"owned_channels": ["*"]})
+    planner = FakeTextChannel(ELLIS_PLANNER, "ellis-planner")
+    for adapter in (ellis, rogue):
+        adapter._client.get_channel = lambda _id, _c=planner: _c
+
+    assert (await ellis.send(ELLIS_PLANNER, "hi")).success is True
+    assert (await rogue.send(ELLIS_PLANNER, "hi")).success is False
+    assert planner.send.await_count == 1
+
+
+def test_registry_owner_agrees_with_what_the_adapter_admits():
+    """``owner_of()`` and adapter admission must never disagree.
+
+    A registry that reports Ellis as the owner while the adapter admits a
+    sibling is worse than no registry: it makes the defect invisible to
+    operators reading the binding.
+    """
+    build_adapter("main", bot_user_id=1000)
+    rogue = build_adapter("nyxia", bot_user_id=1003, extra={"owned_channels": ["*"]})
+
+    assert CHANNEL_OWNERSHIP.owner_of(ELLIS_PLANNER) == credential_fingerprint("token-main")
+    assert rogue._discord_channel_is_owned({ELLIS_PLANNER}) is False
+
+
+def test_wildcard_is_refused_even_without_a_discoverable_credential(caplog):
+    """The tokenless branch of ``claim`` must strip the wildcard too."""
+    with caplog.at_level("ERROR"):
+        granted = CHANNEL_OWNERSHIP.claim(None, ["*", ELLIS_PLANNER])
+
+    assert granted == frozenset({ELLIS_PLANNER})
+    assert caplog.records
+
+
+# ── 12. The typing indicator carries identity too ────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_typing_indicator_suppressed_in_another_credentials_channel(fleet):
+    planner = FakeTextChannel(ELLIS_PLANNER, "ellis-planner")
+    for adapter in fleet:
+        adapter._client.get_channel = lambda _id, _c=planner: _c
+        adapter._client.http = SimpleNamespace(request=AsyncMock())
+
+    ivy = next(a for a in fleet if a.profile_label == "consulting")
+    await ivy.send_typing(ELLIS_PLANNER)
+
+    assert ELLIS_PLANNER not in ivy._typing_tasks
+
+
+@pytest.mark.asyncio
+async def test_typing_indicator_still_runs_for_the_owner(fleet):
+    planner = FakeTextChannel(ELLIS_PLANNER, "ellis-planner")
+    for adapter in fleet:
+        adapter._client.get_channel = lambda _id, _c=planner: _c
+        adapter._client.http = SimpleNamespace(request=AsyncMock())
+
+    ellis = next(a for a in fleet if a.profile_label == "main")
+    try:
+        await ellis.send_typing(ELLIS_PLANNER)
+        assert ELLIS_PLANNER in ellis._typing_tasks
+    finally:
+        await ellis.stop_typing(ELLIS_PLANNER)
+
+
+@pytest.mark.asyncio
+async def test_typing_indicator_unaffected_when_ownership_is_unconfigured(
+    unowned_fleet,
+):
+    planner = FakeTextChannel(ELLIS_PLANNER, "ellis-planner")
+    for adapter in unowned_fleet:
+        adapter._client.get_channel = lambda _id, _c=planner: _c
+        adapter._client.http = SimpleNamespace(request=AsyncMock())
+
+    ivy = next(a for a in unowned_fleet if a.profile_label == "consulting")
+    try:
+        await ivy.send_typing(ELLIS_PLANNER)
+        assert ELLIS_PLANNER in ivy._typing_tasks
+    finally:
+        await ivy.stop_typing(ELLIS_PLANNER)
