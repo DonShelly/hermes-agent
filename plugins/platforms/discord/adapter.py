@@ -63,6 +63,10 @@ _DISCORD_COMMAND_SYNC_MAX_RATE_LIMIT_SLEEP_SECONDS = 30.0
 _DISCORD_MAX_APP_COMMANDS = 100
 _DISCORD_SELECT_FIELD_LIMIT = 100
 _DISCORD_BUTTON_LABEL_LIMIT = 80
+# Snowflakes are 17-19 digits today; accept a wider band so a future id width
+# doesn't silently drop a mention, and reject anything non-numeric so a stray
+# value can never smuggle markup (`@everyone`, a role ping) into `<@…>`.
+_DISCORD_SNOWFLAKE_RE = re.compile(r"^\d{15,25}$")
 _DISCORD_ELLIPSIS = "\u2026"
 _DISCORD_NONCONVERSATIONAL_METADATA_KEYS = frozenset({
     "non_conversational",
@@ -6772,6 +6776,23 @@ class DiscordAdapter(BasePlatformAdapter):
             body = body[: max(0, budget - len(truncated_suffix))] + truncated_suffix
         return f"{prefix}{body}{suffix}"
 
+    @staticmethod
+    def _trusted_trigger_user_id(metadata: Optional[dict]) -> Optional[str]:
+        """Return the gateway-stamped triggering user id, if it is mentionable.
+
+        Only ``gateway.run._clarify_prompt_metadata`` writes ``trigger_user_id``,
+        from the authenticated author of the inbound message. The shape check
+        is defence in depth: model-authored text never reaches this key, and
+        nothing that isn't a bare snowflake is allowed to become a mention.
+        """
+        if not isinstance(metadata, dict):
+            return None
+        raw = metadata.get("trigger_user_id")
+        if raw is None:
+            return None
+        user_id = str(raw).strip()
+        return user_id if _DISCORD_SNOWFLAKE_RE.match(user_id) else None
+
     def _approval_mention_content(self) -> Optional[str]:
         """Return user mentions for approval prompts when explicitly enabled.
 
@@ -6974,7 +6995,8 @@ class DiscordAdapter(BasePlatformAdapter):
 
             # Discord embed description limit is 4096; trim conservatively.
             max_desc = 4088
-            body = str(question or "").strip()
+            question_text = str(question or "").strip()
+            body = question_text
             if len(body) > max_desc:
                 body = body[: max_desc - 3] + "..."
 
@@ -7047,11 +7069,35 @@ class DiscordAdapter(BasePlatformAdapter):
                 if clean_choices
                 else "\n\nReply in this channel with your answer."
             )
+            # @mention whoever triggered the turn (ELS-1086) — the prompt
+            # otherwise reads as just another channel message and blocks the
+            # agent until it times out unnoticed.
+            header = "❓ **Hermes needs your input**"
+            trigger_user_id = self._trusted_trigger_user_id(metadata)
+            if trigger_user_id and f"<@{trigger_user_id}>" not in question_text:
+                # Skipped when the question already quotes the mention (the
+                # model echoing the asker): one ping, never two.
+                header = f"<@{trigger_user_id}>\n{header}"
             content = self._self_contained_prompt_content(
-                "❓ **Hermes needs your input**", str(question or "").strip(),
-                tail=clarify_tail,
+                header, question_text, tail=clarify_tail,
             )
-            msg = await channel.send(content=content, embed=embed, view=view) if view else await channel.send(content=content, embed=embed)
+
+            send_kwargs: Dict[str, Any] = {"content": content, "embed": embed}
+            if view is not None:
+                send_kwargs["view"] = view
+            if trigger_user_id:
+                allowed_mentions_cls = getattr(discord, "AllowedMentions", None)
+                if allowed_mentions_cls is not None:
+                    # Pin the ping list to the one id the gateway vouched for.
+                    # The question is model output, so any other `<@…>` in it
+                    # must render inert rather than page a real person.
+                    send_kwargs["allowed_mentions"] = allowed_mentions_cls(
+                        users=[_Snowflake(int(trigger_user_id))],
+                        roles=False,
+                        everyone=False,
+                        replied_user=False,
+                    )
+            msg = await channel.send(**send_kwargs)
             if view:
                 view._message = msg  # store for on_timeout expiration editing
             return SendResult(success=True, message_id=str(msg.id))

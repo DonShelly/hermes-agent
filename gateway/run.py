@@ -316,6 +316,31 @@ def _non_conversational_metadata(
     return merged
 
 
+def _clarify_prompt_metadata(
+    metadata: Optional[Dict[str, Any]] = None,
+    source: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Carry the trusted triggering user id into a Discord clarify send.
+
+    "❓ Hermes needs your input" renders as an ordinary channel message, so in
+    a busy channel it scrolls past unread and the agent blocks until the
+    clarify times out.  The Discord adapter fixes that by @mentioning whoever
+    triggered the turn — but only the gateway knows who that is, and the
+    prompt question is model output, so the id has to travel out-of-band in
+    metadata rather than be parsed back out of the rendered text.
+
+    Other platforms get their metadata back untouched.
+    """
+    if _gateway_platform_value(getattr(source, "platform", None)) != "discord":
+        return metadata
+    user_id = str(getattr(source, "user_id", "") or "").strip()
+    if not user_id:
+        return metadata
+    merged = dict(metadata or {})
+    merged["trigger_user_id"] = user_id
+    return merged
+
+
 def _seed_hygiene_system_prompt(
     agent: Any,
     session_row: Optional[Dict[str, Any]],
@@ -4692,7 +4717,9 @@ class TurnRunner:
                     choices=list(choices) if choices else None,
                     clarify_id=clarify_id,
                     session_key=ctx.session_key or "",
-                    metadata=ctx._status_thread_metadata,
+                    metadata=_clarify_prompt_metadata(
+                        ctx._status_thread_metadata, ctx.source
+                    ),
                 ),
                 ctx._loop_for_step,
                 logger=logger,
