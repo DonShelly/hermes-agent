@@ -27,6 +27,11 @@ SRC="$(pwd)"
 ADAPTER="plugins/platforms/discord/adapter.py"
 POLICY="plugins/platforms/discord/channel_policy.py"
 SUITE="tests/gateway/test_discord_identity_isolation.py"
+# The shared-channel exemption (ELS-1120) is a second suite, deliberately kept
+# out of the exclusivity file so that file stays byte-identical proof that the
+# exemption changed nothing about exclusive ownership. Both run for every
+# mutant: an exemption mutant must not be able to hide behind the other suite.
+SUITE_SHARED="tests/gateway/test_discord_shared_channels.py"
 
 survivors=()
 unapplied=()
@@ -59,7 +64,7 @@ run_case() {
   fi
 
   suite_out="$( cd "$work" && HERMES_HOME="$(mktemp -d)" PYTHONDONTWRITEBYTECODE=1 \
-      PYTHONPATH=. "$PY" -m pytest "$SUITE" -q -p no:cacheprovider --no-header 2>&1 )"
+      PYTHONPATH=. "$PY" -m pytest "$SUITE" "$SUITE_SHARED" -q -p no:cacheprovider --no-header 2>&1 )"
   rc=$?
   echo "$suite_out" | tail -n 12
   echo "-- standalone reproduction --"
@@ -132,6 +137,36 @@ run_case "M9b — full cc97a52 wildcard behaviour restored (refusal + short-circ
 
 run_case "M10 — typing-indicator identity gate removed" "$ADAPTER" \
   perl -0pi -e 's/        if not self\._discord_cached_chat_id_owned\(chat_id\):\n(.|\n)*?            return\n        # Don.t start a duplicate loop/        # Do not start a duplicate loop/' "$ADAPTER"
+
+# ── Added in ELS-1120: every safeguard the shared-channel exemption adds.
+# M9 already covers the wildcard refusal for BOTH keys — owned_channels and
+# shared_channels share one `_strip_wildcard`, so there is deliberately no
+# separate wildcard mutant here; deleting that block breaks both.
+
+run_case "M11 — shared grant survives an exclusive claim (revocation removed)" "$POLICY" \
+  perl -0pi -e 's/        self\._sharers\.pop\(channel, None\)\n        self\._grants = \[\n            record for record in self\._grants if record\.revoke\(channel\)\n        \]\n/        self._sharers.pop(channel, None)\n/' "$POLICY"
+
+run_case "M12 — shared claim on an exclusively owned channel accepted" "$POLICY" \
+  perl -0pi -e 's/                owner = self\._owners\.get\(channel\)\n                if owner is not None:\n(.|\n)*?                    continue\n                self\._sharers\.setdefault/                self._sharers.setdefault/' "$POLICY"
+
+run_case "M13 — backfill scan widened to shared channels" "$ADAPTER" \
+  perl -0pi -e 's/        owned = self\._discord_exclusive_channels\(\)/        owned = self._discord_owned_channels()/' "$ADAPTER"
+
+run_case "M14 — a shared-only profile left ungated" "$ADAPTER" \
+  perl -0pi -e 's/        if owned is None and shared is None:\n            return None/        if owned is None:\n            return None/' "$ADAPTER"
+
+run_case "M15 — shared grants dropped at ingress (exemption inert)" "$ADAPTER" \
+  perl -0pi -e 's/        return getattr\(self, "_actionable_channels", None\)/        return getattr(self, "_owned_channels", None)/' "$ADAPTER"
+
+run_case "M17 — shared claim grants every shared room, not the declared one" "$POLICY" \
+  perl -0pi -e 's/                self\._sharers\.setdefault\(channel, set\(\)\)\.add\(fingerprint\)\n                granted\.add\(channel\)/                self._sharers.setdefault(channel, set()).add(fingerprint)\n                granted.update(self._sharers)/' "$POLICY"
+
+# Per-credential dedupe is what makes a shared channel produce one reply per
+# persona rather than one reply total. It is not code this change wrote, so it
+# is mutated where the adapter binds it: one cache shared by every credential.
+run_case "M16 — message dedupe made process-global (one reply, not two)" "$ADAPTER" \
+  bash -c "perl -0pi -e 's/        self\._dedup = MessageDeduplicator\(\)/        self._dedup = _MUTANT_SHARED_DEDUP/' '$ADAPTER' && \
+           perl -0pi -e 's/^(from gateway\.platforms\.helpers import MessageDeduplicator.*)\$/\$1\n_MUTANT_SHARED_DEDUP = MessageDeduplicator()/m' '$ADAPTER'"
 
 echo "=============================================================="
 if [ ${#unapplied[@]} -gt 0 ]; then
