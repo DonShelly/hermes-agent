@@ -35,6 +35,29 @@ the obvious thing to copy into ``owned_channels`` — but "I own everything" is
 the negation of exclusive ownership, and honouring it would hand every channel
 back to every credential that wrote it. The registry therefore refuses a
 wildcard ownership declaration and logs it; see :meth:`ChannelOwnershipRegistry.claim`.
+
+Shared channels (the ``#sister-lounge`` exemption)
+--------------------------------------------------
+One room deliberately answers with TWO personas. Exclusive ownership cannot
+express that, so ``extra.shared_channels`` is the narrow escape hatch:
+:meth:`ChannelOwnershipRegistry.claim_shared` admits several credentials to the
+same channel. It stays an allowlist — only credentials that name the channel are
+admitted, never all of them — and it takes explicit ids only, for the same
+reason ``owned_channels`` does.
+
+The two modes are mutually exclusive per channel, and mixing them is a
+configuration error the registry resolves one way only: **exclusive wins**. A
+channel named in one credential's ``owned_channels`` and another's
+``shared_channels`` ends up bound to the exclusive owner alone, whichever
+adapter was built first, and every step is logged at ERROR. That keeps the
+mistake from ever widening who answers, which is the failure mode that matters
+here; see :meth:`ChannelOwnershipRegistry._clear_conflicting_shared_grants`
+for why the stricter "nobody gets it" reading was rejected.
+
+Revocation is the only path that mutates a grant after it was handed out, and
+it runs where every other claim runs — while adapters are being constructed at
+gateway start-up (``GatewayRunner._start_one_profile_adapters``), never during
+awaited ingress. Adapters keep reading their own frozen attribute.
 """
 
 from __future__ import annotations
@@ -43,7 +66,8 @@ import hashlib
 import logging
 import os
 import threading
-from typing import Any, Dict, Iterable, Optional
+import weakref
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +146,49 @@ def credential_fingerprint(token: Any) -> Optional[str]:
     return digest.hexdigest()[:16]
 
 
+class _GrantRecord:
+    """One credential's live grant, so a conflicted channel can be taken back.
+
+    ``on_revoke`` is held weakly: the gateway discards and rebuilds adapters
+    after a fatal websocket error, and a strong reference here would pin every
+    dead adapter for the life of the process.
+    """
+
+    __slots__ = ("fingerprint", "shared", "channels", "_on_revoke")
+
+    def __init__(
+        self,
+        fingerprint: str,
+        shared: bool,
+        channels: Set[str],
+        on_revoke: Optional[Callable[[str], None]],
+    ) -> None:
+        self.fingerprint = fingerprint
+        self.shared = shared
+        self.channels = channels
+        self._on_revoke: Any = None
+        if on_revoke is None:
+            return
+        if hasattr(on_revoke, "__self__"):
+            self._on_revoke = weakref.WeakMethod(on_revoke)
+        else:
+            self._on_revoke = lambda _cb=on_revoke: _cb
+
+    def revoke(self, channel: str) -> bool:
+        """Drop *channel* from this grant. False when the holder is gone."""
+        self.channels.discard(channel)
+        if self._on_revoke is None:
+            return True
+        callback = self._on_revoke()
+        if callback is None:
+            return False
+        try:
+            callback(channel)
+        except Exception:  # pragma: no cover - defensive
+            logger.debug("Channel grant revocation callback failed", exc_info=True)
+        return True
+
+
 class ChannelOwnershipRegistry:
     """Process-wide channel→credential binding, resolved at construction.
 
@@ -135,11 +202,20 @@ class ChannelOwnershipRegistry:
     A ``"*"`` entry is refused outright: ownership is exclusive, so there is no
     coherent grant for "every channel", and accepting one would silently
     re-open the identity race for every channel another credential owns.
+
+    ``claim_shared`` is the deliberate exemption for a channel that answers
+    with more than one persona. The two modes never mix on one channel: see
+    :meth:`_clear_conflicting_shared_grants` for what happens when a config
+    asks them to.
     """
 
     def __init__(self) -> None:
         self._owners: Dict[str, str] = {}
-        self._lock = threading.Lock()
+        # channel → fingerprints admitted by an explicit shared declaration.
+        self._sharers: Dict[str, Set[str]] = {}
+        self._grants: List[_GrantRecord] = []
+        # Re-entrant: conflict handling runs inside a claim that already holds it.
+        self._lock = threading.RLock()
 
     def claim(
         self,
@@ -147,23 +223,10 @@ class ChannelOwnershipRegistry:
         channels: Iterable[str],
         *,
         adapter_name: str = "discord",
+        on_revoke: Optional[Callable[[str], None]] = None,
     ) -> frozenset:
-        """Bind *channels* to *fingerprint*; return the channels granted."""
-        declared = parse_channel_entries(list(channels))
-        if WILDCARD in declared:
-            # Refused, not honoured: a wildcard owner owns every channel every
-            # other credential owns, which is the race this registry exists to
-            # close. The remaining explicit ids are still granted, so a profile
-            # written as ["*", <ids>] keeps the ids and loses only the wildcard.
-            logger.error(
-                "[%s] Ignoring '%s' in platforms.discord.extra.owned_channels: "
-                "channel ownership is exclusive and cannot be claimed with a "
-                "wildcard. List the channel ids this credential owns, or omit "
-                "owned_channels entirely to leave ownership unconfigured.",
-                adapter_name,
-                WILDCARD,
-            )
-            declared = frozenset(declared - {WILDCARD})
+        """Bind *channels* to *fingerprint* exclusively; return what was granted."""
+        declared = self._strip_wildcard(channels, adapter_name, "owned_channels")
         if fingerprint is None:
             # No discoverable credential (never happens for a connectable
             # Discord adapter — connect() requires a bot token). Nothing can
@@ -173,6 +236,7 @@ class ChannelOwnershipRegistry:
         granted = set()
         with self._lock:
             for channel in declared:
+                self._clear_conflicting_shared_grants(channel, adapter_name)
                 owner = self._owners.get(channel)
                 if owner is None or owner == fingerprint:
                     self._owners[channel] = fingerprint
@@ -187,6 +251,127 @@ class ChannelOwnershipRegistry:
                     adapter_name,
                     channel,
                 )
+            return self._record_grant(fingerprint, False, granted, on_revoke)
+
+    def claim_shared(
+        self,
+        fingerprint: Optional[str],
+        channels: Iterable[str],
+        *,
+        adapter_name: str = "discord",
+        on_revoke: Optional[Callable[[str], None]] = None,
+    ) -> frozenset:
+        """Admit *fingerprint* to channels it shares with other credentials.
+
+        Unlike :meth:`claim`, several credentials may hold the same channel —
+        that is the whole point. It is still an allowlist: a credential that
+        does not name the channel is not admitted by someone else naming it.
+        """
+        declared = self._strip_wildcard(channels, adapter_name, "shared_channels")
+        if fingerprint is None:
+            return declared
+        granted = set()
+        with self._lock:
+            for channel in declared:
+                owner = self._owners.get(channel)
+                if owner is not None:
+                    # An exclusive owner is already bound. Refuse rather than
+                    # widen: see _refuse_shared_over_exclusive.
+                    self._refuse_shared_over_exclusive(channel, adapter_name)
+                    continue
+                self._sharers.setdefault(channel, set()).add(fingerprint)
+                granted.add(channel)
+            return self._record_grant(fingerprint, True, granted, on_revoke)
+
+    def _strip_wildcard(
+        self, channels: Iterable[str], adapter_name: str, key: str
+    ) -> frozenset:
+        """Normalise a declaration, refusing a wildcard claim on either key."""
+        declared = parse_channel_entries(list(channels))
+        if WILDCARD in declared:
+            # Refused, not honoured: a wildcard owner owns every channel every
+            # other credential owns, which is the race this registry exists to
+            # close. The remaining explicit ids are still granted, so a profile
+            # written as ["*", <ids>] keeps the ids and loses only the wildcard.
+            # A wildcard SHARE is refused for the same reason — it would admit
+            # this credential to every sibling's channel, which is that race
+            # with an extra step.
+            logger.error(
+                "[%s] Ignoring '%s' in platforms.discord.extra.%s: "
+                "channel ownership is exclusive and cannot be claimed with a "
+                "wildcard. List the channel ids this credential owns, or omit "
+                "%s entirely to leave ownership unconfigured.",
+                adapter_name,
+                WILDCARD,
+                key,
+                key,
+            )
+            declared = frozenset(declared - {WILDCARD})
+        return declared
+
+    def _clear_conflicting_shared_grants(self, channel: str, adapter_name: str) -> None:
+        """Take *channel* back from its shared holders for an exclusive owner.
+
+        Reached when one credential declares a channel ``shared`` and another
+        declares the same id ``owned``. That is a configuration mistake either
+        way; the question is which way to fail. Exclusive wins, always:
+
+        * It is the narrower outcome. At most one credential can answer in the
+          channel afterwards, so the mistake can never produce the duplicate
+          reply this module exists to prevent.
+        * It is order-independent. Whether the sharer or the owner is built
+          first, the channel ends up bound to the exclusive owner alone —
+          answering identity never depends on profile start-up order.
+
+        The rejected alternative was retiring the channel for everyone. It is
+        marginally "more closed", but it takes a working channel dark over a
+        one-line config typo somewhere else, which is a worse production
+        failure than the one it prevents.
+        """
+        if not self._sharers.get(channel):
+            return
+        logger.error(
+            "[%s] Discord channel %s is declared in "
+            "platforms.discord.extra.shared_channels by one credential and in "
+            "platforms.discord.extra.owned_channels by another. Exclusive "
+            "ownership wins: revoking the shared grant so exactly one "
+            "credential answers there. Remove one of the two declarations — "
+            "a channel is either owned by one credential or shared by the "
+            "credentials that name it, never both.",
+            adapter_name,
+            channel,
+        )
+        self._sharers.pop(channel, None)
+        self._grants = [
+            record for record in self._grants if record.revoke(channel)
+        ]
+
+    def _refuse_shared_over_exclusive(self, channel: str, adapter_name: str) -> None:
+        """Refuse a shared declaration on an exclusively-owned channel.
+
+        The mirror of :meth:`_clear_conflicting_shared_grants` for the opposite build
+        order, and the same outcome: the exclusive owner keeps the channel and
+        the credential that declared it shared stays silent there.
+        """
+        logger.error(
+            "[%s] Refusing platforms.discord.extra.shared_channels claim on "
+            "Discord channel %s: another credential already owns it "
+            "exclusively via platforms.discord.extra.owned_channels. Remove "
+            "the channel from that owned_channels list if it is meant to "
+            "answer with more than one persona.",
+            adapter_name,
+            channel,
+        )
+
+    def _record_grant(
+        self,
+        fingerprint: str,
+        shared: bool,
+        granted: Set[str],
+        on_revoke: Optional[Callable[[str], None]],
+    ) -> frozenset:
+        """Remember a grant so a later conflict can revoke it, then return it."""
+        self._grants.append(_GrantRecord(fingerprint, shared, set(granted), on_revoke))
         return frozenset(granted)
 
     def owner_of(self, channel: str) -> Optional[str]:
@@ -194,10 +379,17 @@ class ChannelOwnershipRegistry:
         with self._lock:
             return self._owners.get(str(channel))
 
+    def sharers_of(self, channel: str) -> frozenset:
+        """Return the fingerprints admitted to *channel* as a shared channel."""
+        with self._lock:
+            return frozenset(self._sharers.get(str(channel), ()))
+
     def reset(self) -> None:
         """Drop every binding. Test-support only."""
         with self._lock:
             self._owners.clear()
+            self._sharers.clear()
+            self._grants.clear()
 
 
 # One registry per gateway process — adapters for every profile register here.

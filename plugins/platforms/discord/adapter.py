@@ -1038,11 +1038,8 @@ class DiscordAdapter(BasePlatformAdapter):
         self._credential_fingerprint = _credential_fingerprint(
             getattr(config, "token", None)
         )
-        _declared_owned = (
-            config.extra.get("owned_channels")
-            if isinstance(getattr(config, "extra", None), dict)
-            else None
-        )
+        _extra = config.extra if isinstance(getattr(config, "extra", None), dict) else {}
+        _declared_owned = _extra.get("owned_channels")
         self._owned_channels: Optional[frozenset] = (
             None
             if _declared_owned is None
@@ -1050,8 +1047,26 @@ class DiscordAdapter(BasePlatformAdapter):
                 self._credential_fingerprint,
                 _parse_channel_entries(_declared_owned),
                 adapter_name=self.name,
+                on_revoke=self._revoke_channel_grant,
             )
         )
+        # Shared channels are the narrow exemption from exclusivity: a room
+        # that deliberately answers with two personas (#sister-lounge). Only
+        # credentials that name the channel are admitted — it is an allowlist,
+        # not an opening — and a channel that appears here for one credential
+        # and in another's owned_channels goes to the exclusive owner, loudly.
+        _declared_shared = _extra.get("shared_channels")
+        self._shared_channels: Optional[frozenset] = (
+            None
+            if _declared_shared is None
+            else CHANNEL_OWNERSHIP.claim_shared(
+                self._credential_fingerprint,
+                _parse_channel_entries(_declared_shared),
+                adapter_name=self.name,
+                on_revoke=self._revoke_channel_grant,
+            )
+        )
+        self._actionable_channels: Optional[frozenset] = self._resolve_actionable_channels()
 
     def _config_value(
         self, key: str, default: Any, *, env_key: Optional[str] = None
@@ -1101,9 +1116,59 @@ class DiscordAdapter(BasePlatformAdapter):
             getattr(self, "_channel_policy_snapshot", None), key
         )
 
-    def _discord_owned_channels(self) -> Optional[frozenset]:
-        """Channels bound to this credential, or None when unconfigured."""
+    def _resolve_actionable_channels(self) -> Optional[frozenset]:
+        """Union of this credential's exclusive and shared grants.
+
+        ``None`` — and only ``None`` — means "this deployment did not configure
+        channel ownership at all", which every gate below reads as "admit
+        everything", preserving single-credential deployments. A profile that
+        declares either key is gated: declaring ``shared_channels`` alone
+        yields an empty exclusive set, not an ungated adapter.
+        """
+        owned = getattr(self, "_owned_channels", None)
+        shared = getattr(self, "_shared_channels", None)
+        if owned is None and shared is None:
+            return None
+        return frozenset(owned or frozenset()) | frozenset(shared or frozenset())
+
+    def _revoke_channel_grant(self, channel: str) -> None:
+        """Give up a shared channel an exclusive owner has claimed.
+
+        Called by ``ChannelOwnershipRegistry`` from inside another adapter's
+        ``claim``/``claim_shared`` — i.e. while the gateway is constructing
+        adapters at start-up, never during awaited ingress. The gates read the
+        rebound attribute; attribute assignment is atomic, so a concurrent
+        reader sees the old or the new frozen set, never a torn one.
+        """
+        if self._owned_channels is not None:
+            self._owned_channels = self._owned_channels - {channel}
+        if self._shared_channels is not None:
+            self._shared_channels = self._shared_channels - {channel}
+        self._actionable_channels = self._resolve_actionable_channels()
+
+    def _discord_exclusive_channels(self) -> Optional[frozenset]:
+        """Channels bound to this credential ALONE, or None when unconfigured.
+
+        Narrower than :meth:`_discord_owned_channels`: shared channels are
+        deliberately absent, so anything that must have exactly one owner
+        (the missed-message backfill scan) reads this instead.
+        """
         return getattr(self, "_owned_channels", None)
+
+    def _discord_shared_channels(self) -> frozenset:
+        """Channels this credential shares with other credentials by config."""
+        return getattr(self, "_shared_channels", None) or frozenset()
+
+    def _discord_owned_channels(self) -> Optional[frozenset]:
+        """Channels this credential may act in, or None when unconfigured.
+
+        "Owned" here is the ingress question — *may this credential answer
+        here?* — so it spans both grants: channels owned exclusively, plus the
+        shared channels this credential explicitly declared. Exclusivity is
+        still enforced, one layer up: the registry is what refuses to hand the
+        same channel to two credentials unless both declared it shared.
+        """
+        return getattr(self, "_actionable_channels", None)
 
     def _discord_channel_is_owned(self, channel_keys: set) -> bool:
         """True when this credential owns one of *channel_keys*.
@@ -2176,11 +2241,19 @@ class DiscordAdapter(BasePlatformAdapter):
         credential would re-scan every channel in the shared allowlist and
         race to claim the same missed messages.
 
+        Deliberately narrowed to the EXCLUSIVE grant, so a shared channel is
+        never scanned by anyone. Two credentials scanning one channel would
+        both walk the same history window and both write "discovered" to their
+        own recovery ledger — the ledgers are per-profile, so neither can see
+        the other's claim, and the room would replay its backlog twice. Live
+        traffic in a shared channel is unaffected: it arrives as a gateway
+        event per credential, which is exactly the two answers we want.
+
         The wildcard below is the backfill *scan target* ``channels: "*"``,
         not an ownership claim: "scan everything" is narrowed to "scan
         everything I own". ``owned`` itself never contains a wildcard.
         """
-        owned = self._discord_owned_channels()
+        owned = self._discord_exclusive_channels()
         if owned is None:
             return channels
         if _CHANNEL_WILDCARD in channels:
@@ -9836,8 +9909,8 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     the adapter reads via ``os.getenv()``.
 
     **Channel policy does not.** ``free_response_channels``,
-    ``ignored_channels``, ``allowed_channels``, ``no_thread_channels`` and
-    ``owned_channels`` are returned in the seeded ``PlatformConfig.extra``
+    ``ignored_channels``, ``allowed_channels``, ``no_thread_channels``,
+    ``owned_channels`` and ``shared_channels`` are returned in the seeded ``PlatformConfig.extra``
     instead. ``os.environ`` is process-global; a multiplexing gateway runs one
     Discord adapter per profile in one process, so writing channel policy into
     the environment gave every authenticated bot credential the SAME admission
@@ -9894,13 +9967,15 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     # process environment for a key it was configured with.
     #
     # ``owned_channels`` rides the same path — it binds each channel to
-    # exactly one bot credential.
+    # exactly one bot credential — and so does ``shared_channels``, the
+    # explicit exemption for a channel that answers with two personas.
     for _yaml_key in (
         "free_response_channels",
         "ignored_channels",
         "allowed_channels",
         "no_thread_channels",
         "owned_channels",
+        "shared_channels",
     ):
         if _yaml_key in platform_extra_cfg:
             # An explicit ``platforms.discord.extra`` entry already reaches
