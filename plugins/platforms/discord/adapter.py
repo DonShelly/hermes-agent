@@ -1146,14 +1146,35 @@ class DiscordAdapter(BasePlatformAdapter):
             self._shared_channels = self._shared_channels - {channel}
         self._actionable_channels = self._resolve_actionable_channels()
 
+    def _discord_ownership_configured(self) -> bool:
+        """True when this deployment configured channel ownership at all.
+
+        Either key counts: ``owned_channels`` or ``shared_channels``. This is
+        the distinction between "no restriction configured" and "restricted to
+        nothing", and it has to be asked separately from *what* was granted,
+        because an empty grant and an absent one are both falsy.
+        """
+        return self._discord_owned_channels() is not None
+
     def _discord_exclusive_channels(self) -> Optional[frozenset]:
         """Channels bound to this credential ALONE, or None when unconfigured.
 
         Narrower than :meth:`_discord_owned_channels`: shared channels are
         deliberately absent, so anything that must have exactly one owner
         (the missed-message backfill scan) reads this instead.
+
+        ``None`` is reserved for the deployment that configured NEITHER key,
+        where every gate admits everything. A profile that declares only
+        ``shared_channels`` is configured and owns nothing exclusively, so it
+        gets an empty set: it is restricted to nothing, not unrestricted.
+        Returning its bare ``_owned_channels`` (``None``) instead made the
+        backfill scan skip narrowing entirely and let two credentials scan the
+        same shared room — ELS-1121.
         """
-        return getattr(self, "_owned_channels", None)
+        if not self._discord_ownership_configured():
+            return None
+        owned = getattr(self, "_owned_channels", None)
+        return frozenset() if owned is None else owned
 
     def _discord_shared_channels(self) -> frozenset:
         """Channels this credential shares with other credentials by config."""
@@ -2252,6 +2273,10 @@ class DiscordAdapter(BasePlatformAdapter):
         The wildcard below is the backfill *scan target* ``channels: "*"``,
         not an ownership claim: "scan everything" is narrowed to "scan
         everything I own". ``owned`` itself never contains a wildcard.
+
+        ``None`` here means ownership was never configured, and only that —
+        see :meth:`_discord_exclusive_channels`. A configured credential with
+        no exclusive grant scans nothing, wildcard scan target included.
         """
         owned = self._discord_exclusive_channels()
         if owned is None:
