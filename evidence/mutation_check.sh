@@ -32,6 +32,10 @@ SUITE="tests/gateway/test_discord_identity_isolation.py"
 # exemption changed nothing about exclusive ownership. Both run for every
 # mutant: an exemption mutant must not be able to hide behind the other suite.
 SUITE_SHARED="tests/gateway/test_discord_shared_channels.py"
+# The ELS-1121 reviewer's independent counterexamples, committed as written.
+# They run for every mutant too: a net built without the author's fixtures is
+# the one most likely to notice a safeguard the author's own tests assume.
+SUITE_REVIEW="tests/gateway/test_zz_brunel_review.py"
 
 survivors=()
 unapplied=()
@@ -64,7 +68,8 @@ run_case() {
   fi
 
   suite_out="$( cd "$work" && HERMES_HOME="$(mktemp -d)" PYTHONDONTWRITEBYTECODE=1 \
-      PYTHONPATH=. "$PY" -m pytest "$SUITE" "$SUITE_SHARED" -q -p no:cacheprovider --no-header 2>&1 )"
+      PYTHONPATH=. "$PY" -m pytest "$SUITE" "$SUITE_SHARED" "$SUITE_REVIEW" \
+      -q -p no:cacheprovider --no-header 2>&1 )"
   rc=$?
   echo "$suite_out" | tail -n 12
   echo "-- standalone reproduction --"
@@ -167,6 +172,19 @@ run_case "M17 — shared claim grants every shared room, not the declared one" "
 run_case "M16 — message dedupe made process-global (one reply, not two)" "$ADAPTER" \
   bash -c "perl -0pi -e 's/        self\._dedup = MessageDeduplicator\(\)/        self._dedup = _MUTANT_SHARED_DEDUP/' '$ADAPTER' && \
            perl -0pi -e 's/^(from gateway\.platforms\.helpers import MessageDeduplicator.*)\$/\$1\n_MUTANT_SHARED_DEDUP = MessageDeduplicator()/m' '$ADAPTER'"
+
+# ── Added in the ELS-1121 remediation: the scan scope of a profile that
+# declares shared_channels and no owned_channels. `None` from the exclusive
+# grant used to mean two different things — "ownership unconfigured" and
+# "owns nothing exclusively" — and the second one silently skipped narrowing.
+
+run_case "M18 — exclusive grant conflates unconfigured with owns-nothing (ELS-1121 defect restored)" "$ADAPTER" \
+  perl -0pi -e 's/        if not self\._discord_ownership_configured\(\):\n            return None\n        owned = getattr\(self, "_owned_channels", None\)\n        return frozenset\(\) if owned is None else owned/        return getattr(self, "_owned_channels", None)/' "$ADAPTER"
+
+# Same safeguard, the other edit that breaks it: keep the configured check but
+# hand the caller a bare None again, which every gate reads as unrestricted.
+run_case "M18b — configured credential with no exclusive grant returns None" "$ADAPTER" \
+  perl -0pi -e 's/        owned = getattr\(self, "_owned_channels", None\)\n        return frozenset\(\) if owned is None else owned/        return getattr(self, "_owned_channels", None)/' "$ADAPTER"
 
 echo "=============================================================="
 if [ ${#unapplied[@]} -gt 0 ]; then

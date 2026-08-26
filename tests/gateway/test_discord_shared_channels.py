@@ -116,6 +116,14 @@ def _isolate(monkeypatch, tmp_path):
     CHANNEL_OWNERSHIP.reset()
 
 
+# ``owned=None`` already means "this profile's default list", so it cannot
+# also mean "emit no owned_channels key at all". Without a second sentinel the
+# shared-only config shape is unreachable through this helper — which is how
+# the backfill defect in ELS-1121 hid behind a test that hand-set the private
+# attributes instead of building one.
+OMIT = object()
+
+
 def build_adapter(profile, *, owned=None, shared=None, extra=None):
     """One credential configured the way the deployed profiles are.
 
@@ -123,15 +131,17 @@ def build_adapter(profile, *, owned=None, shared=None, extra=None):
     credential may answer in — owned *and* shared. That is the deployed shape:
     the two keys are orthogonal, so a shared channel has to be admitted by the
     allowlist as well as exempted from exclusivity.
+
+    Pass ``owned=OMIT`` for a profile that declares no ``owned_channels`` key.
     """
     owned = OWNED.get(profile, []) if owned is None else owned
     shared = SHARED.get(profile, []) if shared is None else shared
-    reachable = list(owned) + list(shared)
+    reachable = ([] if owned is OMIT else list(owned)) + list(shared)
     adapter_extra = {
         "allowed_channels": reachable,
         "free_response_channels": reachable,
     }
-    if owned is not None:
+    if owned is not OMIT:
         adapter_extra["owned_channels"] = list(owned)
     if shared:
         adapter_extra["shared_channels"] = list(shared)
@@ -516,18 +526,108 @@ def test_shared_channel_is_dropped_from_an_explicit_backfill_list(sisters):
     assert lilith._missed_message_backfill_channels() == {LILITH_CHANNEL}
 
 
+# The three above use profiles that own a channel of their own. A profile that
+# declares ONLY shared_channels has no exclusive grant at all, and that shape
+# is where the scan scope went wrong: an absent grant read as "unrestricted"
+# instead of "restricted to nothing" (ELS-1121).
+
+
+def shared_only(profile, *, allowed=None, backfill=None):
+    """A credential whose config names shared_channels and no owned_channels."""
+    return build_adapter(
+        profile,
+        owned=OMIT,
+        shared=[SISTER_LOUNGE],
+        extra={
+            "allowed_channels": list(allowed or [SISTER_LOUNGE]),
+            "missed_message_backfill": dict(backfill or {"enabled": True}),
+        },
+    )
+
+
+def test_shared_only_profiles_scan_nothing_for_missed_messages():
+    """Neither sister may walk the lounge history, so neither replays it.
+
+    Both ledgers are per-profile, so two scanners cannot see each other's
+    claim: the room would answer its whole backlog twice, once per persona.
+    """
+    nyxia = shared_only("nyxia")
+    lilith = shared_only("lilith")
+
+    assert nyxia._missed_message_backfill_channels() == set()
+    assert lilith._missed_message_backfill_channels() == set()
+
+
+def test_shared_only_profile_with_a_wildcard_scan_target_scans_nothing():
+    """``channels: "*"`` narrows to "everything I own alone" — here, nothing.
+
+    Without the fix this returned the literal ``{"*"}``: not one shared room
+    but every channel in the guild, for a credential that owns none of them.
+    """
+    nyxia = shared_only("nyxia", backfill={"enabled": True, "channels": "*"})
+
+    assert nyxia._missed_message_backfill_channels() == set()
+
+
+def test_shared_only_profile_cannot_scan_another_credentials_channel():
+    """A stale global-era allowlist must not become a scan grant.
+
+    ``allowed_channels`` still naming the planner is exactly the config this
+    whole ticket is migrating away from, and it is admission, never ownership.
+    """
+    main = build_adapter("main")
+    guest = shared_only("nyxia", allowed=[SISTER_LOUNGE, ELLIS_PLANNER])
+
+    assert ELLIS_PLANNER not in guest._missed_message_backfill_channels()
+    assert main._missed_message_backfill_channels() != set()
+
+
+@pytest.mark.asyncio
+async def test_shared_only_profiles_still_answer_live_traffic_once_each():
+    """Scanning nothing must not cost the exemption its point.
+
+    Live traffic arrives as one gateway event per credential, so both personas
+    answer; only the REST backfill is single-owner.
+    """
+    fleet = [shared_only("nyxia"), shared_only("lilith")]
+    lounge = FakeTextChannel(SISTER_LOUNGE, "sister-lounge")
+
+    who = await dispatched_by(fleet, make_message(lounge, "hello?", msg_id=1451))
+
+    assert who == ["nyxia", "lilith"]
+    assert all(a._missed_message_backfill_channels() == set() for a in fleet)
+
+
 # ── 5. Configuration and registry surface ────────────────────────────────
 
 
 def test_a_shared_only_profile_is_still_gated():
-    """Declaring only ``shared_channels`` must not leave the adapter ungated."""
-    guest = build_adapter("lilith", owned=None, shared=[SISTER_LOUNGE])
-    guest._owned_channels = None
-    guest._shared_channels = frozenset({SISTER_LOUNGE})
-    guest._actionable_channels = guest._resolve_actionable_channels()
+    """Declaring only ``shared_channels`` must not leave the adapter ungated.
+
+    Built from config with no ``owned_channels`` key at all — the shape a
+    profile takes when it exists only to join a shared room. The earlier
+    version of this test set the three private attributes by hand, which
+    skipped the code that resolves them and asserted nothing about scan scope;
+    that is precisely where the ELS-1121 defect lived. Assert both here.
+    """
+    guest = build_adapter(
+        "lilith",
+        owned=OMIT,
+        shared=[SISTER_LOUNGE],
+        extra={"missed_message_backfill": {"enabled": True}},
+    )
+
+    assert "owned_channels" not in guest.config.extra
+    assert guest._owned_channels is None
+    assert guest._shared_channels == frozenset({SISTER_LOUNGE})
 
     assert guest._discord_channel_is_owned({SISTER_LOUNGE}) is True
     assert guest._discord_channel_is_owned({ELLIS_PLANNER}) is False
+
+    # Owning nothing exclusively is "restricted to nothing", not "unrestricted".
+    assert guest._discord_ownership_configured() is True
+    assert guest._discord_exclusive_channels() == frozenset()
+    assert guest._missed_message_backfill_channels() == set()
 
 
 def test_an_adapter_with_neither_key_is_unconfigured():
